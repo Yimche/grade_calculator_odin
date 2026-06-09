@@ -3,6 +3,11 @@ package main
 import t "termcl"
 import tb "termcl/term"
 import "core:fmt"
+import "core:strings"
+import "core:encoding/json"
+import "core:os"
+
+SAVE_PATH :: "grades.json"
 
 Grade :: enum {
     HD, D, CR, P, PX, PS, F,
@@ -10,6 +15,7 @@ Grade :: enum {
 
 Deliverable :: struct {
     name : string,
+    weight: uint,
     mark : uint,
     grade : Grade,
 }
@@ -19,6 +25,7 @@ Course :: struct {
     grade : Grade,
     wam : uint,
     year: uint,
+    available: uint,
     semester: uint,
     deliverables : [dynamic]Deliverable,
 }
@@ -32,13 +39,109 @@ Semester_Slot :: struct {
     year, sem: uint
 }
 
+// --- Save/Load types ---
+
+Save_Deliverable :: struct {
+    name:   string,
+    weight: uint,
+    mark:   uint,
+    grade:  Grade,
+}
+
+Save_Course :: struct {
+    name:         string,
+    grade:        Grade,
+    wam:          uint,
+    year:         uint,
+    available:    uint,
+    semester:     uint,
+    deliverables: []Save_Deliverable,
+}
+
+save_courses :: proc(courses: []Course) -> bool {
+    save_data := make([]Save_Course, len(courses))
+    defer {
+        for &sc in save_data {
+            delete(sc.deliverables)
+        }
+        delete(save_data)
+    }
+
+    for c, i in courses {
+        delivs := make([]Save_Deliverable, len(c.deliverables))
+        for d, j in c.deliverables {
+            delivs[j] = Save_Deliverable{
+                name   = d.name,
+                weight = d.weight,
+                mark   = d.mark,
+                grade  = d.grade,
+            }
+        }
+        save_data[i] = Save_Course{
+            name         = c.name,
+            grade        = c.grade,
+            wam          = c.wam,
+            year         = c.year,
+            available    = c.available,
+            semester     = c.semester,
+            deliverables = delivs,
+        }
+    }
+
+    data, err := json.marshal(save_data, {pretty = true})
+    if err != nil do return false
+    defer delete(data)
+
+    return os.write_entire_file(SAVE_PATH, data) == nil
+}
+
+load_courses :: proc() -> (courses: [dynamic]Course, ok: bool) {
+    data, read_err := os.read_entire_file_from_path(SAVE_PATH, context.allocator)
+    if read_err != nil do return {}, false
+    defer delete(data)
+
+    save_data: []Save_Course
+    err := json.unmarshal(data, &save_data)
+    if err != nil do return {}, false
+    defer {
+        for &sc in save_data {
+            delete(sc.deliverables)
+        }
+        delete(save_data)
+    }
+
+    courses = make([dynamic]Course)
+    for sc in save_data {
+        c := Course{
+            name      = strings.clone(sc.name),
+            grade     = sc.grade,
+            wam       = sc.wam,
+            year      = sc.year,
+            available = sc.available,
+            semester  = sc.semester,
+        }
+
+        for sd in sc.deliverables {
+            append(&c.deliverables, Deliverable{
+                name   = strings.clone(sd.name),
+                weight = sd.weight,
+                mark   = sd.mark,
+                grade  = sd.grade,
+            })
+        }
+
+        append(&courses, c)
+    }
+
+    return courses, true
+}
+
 // Dimensions for each course cell in the grid
 CELL_WIDTH  :: 18
 CELL_HEIGHT :: 4
-GRID_COLS   :: 4
+GRID_COLS   :: 5
 
 draw_main_box :: proc(screen: ^t.Screen, x, y, w, h: uint) {
-    // Top border
     t.move_cursor(screen, y, x)
     t.write(screen, "┌")
     title := " Julian's TUI Grade Calculator "
@@ -46,7 +149,6 @@ draw_main_box :: proc(screen: ^t.Screen, x, y, w, h: uint) {
     for i in uint(len(title))..<w-2 { t.write(screen, "─") }
     t.write(screen, "┐")
 
-    // Sides
     for row in 1..<h-1 {
         t.move_cursor(screen, y + row, x)
         t.write(screen, "│")
@@ -54,7 +156,6 @@ draw_main_box :: proc(screen: ^t.Screen, x, y, w, h: uint) {
         t.write(screen, "│")
     }
 
-    // Bottom border
     t.move_cursor(screen, y + h - 1, x)
     t.write(screen, "└")
     for i in 0..<w-2 { t.write(screen, "─") }
@@ -106,7 +207,6 @@ draw_course_cell :: proc(s: ^t.Screen, course: Course, x, y: uint, selected: boo
     t.write(s, grade_str)
 }
 
-
 draw_semester_row :: proc(
     s: ^t.Screen,
     courses: []Course,
@@ -136,53 +236,56 @@ draw_semester_row :: proc(
 draw_detail_window :: proc(s: ^t.Screen, course: Course, x, y, w, h: uint) {
     draw_box(s, x, y, w, h)
 
-    // Title
     t.move_cursor(s, y + 1, x + 2)
     t.set_text_style(s, {.Bold})
     t.write(s, course.name)
     t.reset_styles(s)
 
-    // Info
     t.move_cursor(s, y + 3, x + 2)
     buf: [128]byte
-    t.write(s, fmt.bprintf(buf[:], "Grade:    %v", course.grade))
+    t.write(s, fmt.bprintf(buf[:], "Grade:           %v", course.grade))
 
     t.move_cursor(s, y + 4, x + 2)
-    t.write(s, fmt.bprintf(buf[:], "WAM:      %d", course.wam))
+    t.write(s, fmt.bprintf(buf[:], "WAM:             %d", course.wam))
 
     t.move_cursor(s, y + 5, x + 2)
-    t.write(s, fmt.bprintf(buf[:], "Year:     %d  Semester: %d", course.year, course.semester))
+    t.write(s, fmt.bprintf(buf[:], "Available marks: %d", course.available))
 
-    // Deliverables header
-    t.move_cursor(s, y + 7, x + 2)
+    t.move_cursor(s, y + 6, x + 2)
+    t.write(s, fmt.bprintf(buf[:], "Year:            %d  Semester: %d", course.year, course.semester))
+
+    t.move_cursor(s, y + 8, x + 2)
     t.set_text_style(s, {.Bold})
     t.write(s, "Deliverables")
     t.reset_styles(s)
 
-    t.move_cursor(s, y + 8, x + 2)
-    t.write(s, "────────────────────────────────")
+    t.move_cursor(s, y + 9, x + 2)
+    t.write(s, "Name         weight   mark   grade")
+    t.move_cursor(s, y + 10, x + 2)
+    t.write(s, "──────────────────────────────────")
 
     if len(course.deliverables) == 0 {
-        t.move_cursor(s, y + 9, x + 2)
+        t.move_cursor(s, y + 11, x + 2)
         t.set_text_style(s, {.Dim})
         t.write(s, "(none)")
         t.reset_styles(s)
     } else {
         for d, i in course.deliverables {
-            t.move_cursor(s, y + 9 + uint(i), x + 2)
-            t.write(s, fmt.bprintf(buf[:], "%-16s  %3d  %v", d.name, d.mark, d.grade))
+            t.move_cursor(s, y + 11 + uint(i), x + 2)
+            mark := fmt.tprintf("%d", d.mark)
+            t.write(s, fmt.bprintf(buf[:],
+                "%-16s %2d    %3s      %v",
+                d.name, d.weight, mark, d.grade,
+            ))
         }
     }
 
-    // Footer
     t.move_cursor(s, y + h - 2, x + 2)
     t.set_text_style(s, {.Dim})
     t.write(s, "ESC to go back")
     t.reset_styles(s)
 }
 
-
-// Build a list of which (year, semester) slots exist
 build_slots :: proc(courses: []Course) -> [dynamic]Semester_Slot {
     slots: [dynamic]Semester_Slot
     outer: for year in 1..=4 {
@@ -198,7 +301,20 @@ build_slots :: proc(courses: []Course) -> [dynamic]Semester_Slot {
     return slots
 }
 
-// Count how many courses are in a given semester
+refresh_slots :: proc(slots: ^[dynamic]Semester_Slot, courses: []Course) {
+    clear(slots)
+    outer: for year in 1..=4 {
+        for sem in 1..=2 {
+            for &c in courses {
+                if c.year == uint(year) && c.semester == uint(sem) {
+                    append(slots, Semester_Slot{uint(year), uint(sem)})
+                    continue outer
+                }
+            }
+        }
+    }
+}
+
 count_in_slot :: proc(courses: []Course, slot: Semester_Slot) -> uint {
     n: uint = 0
     for &c in courses {
@@ -210,7 +326,6 @@ count_in_slot :: proc(courses: []Course, slot: Semester_Slot) -> uint {
     return n
 }
 
-// Get the Nth course in a semester slot
 get_course_at :: proc(courses: []Course, slot: Semester_Slot, col: uint) -> ^Course {
     idx: uint = 0
     for &c in courses {
@@ -227,32 +342,37 @@ main :: proc() {
     defer t.destroy_screen(&screen)
     t.set_term_mode(&screen, .Cbreak)
 
-    courses: [dynamic]Course
-    defer delete(courses)
+    // Load saved data, or fall back to empty
+    courses, load_ok := load_courses()
+    if !load_ok {
+        courses = make([dynamic]Course)
 
-    append(&courses, Course{ name = "COMP1100", grade = .HD, wam = 92, year = 1, semester = 1 })
-    append(&courses, Course{ name = "MATH1005", grade = .D,  wam = 78, year = 1, semester = 1 })
-    append(&courses, Course{ name = "COMP1110", grade = .CR, wam = 68, year = 1, semester = 1 })
-    append(&courses, Course{ name = "STAT1008", grade = .P,  wam = 55, year = 1, semester = 1 })
-    append(&courses, Course{ name = "COMP2100", grade = .HD, wam = 88, year = 1, semester = 2 })
-    append(&courses, Course{ name = "COMP2300", grade = .D,  wam = 75, year = 1, semester = 2 })
-    append(&courses, Course{ name = "COMP4703", grade = .HD, wam = 85, year = 2, semester = 1 })
+        // Seed default data on first run
+        append(&courses, Course{ name = "COMP1100", grade = .HD, wam = 92, year = 1, semester = 1 })
+        append(&courses, Course{ name = "MATH1005", grade = .D,  wam = 78, year = 1, semester = 1 })
+        append(&courses, Course{ name = "COMP1110", grade = .CR, wam = 68, year = 1, semester = 1 })
+        append(&courses, Course{ name = "STAT1008", grade = .P,  wam = 55, year = 1, semester = 1 })
+        append(&courses, Course{ name = "COMP2100", grade = .HD, wam = 88, year = 1, semester = 2 })
+        append(&courses, Course{ name = "COMP2300", grade = .D,  wam = 75, year = 1, semester = 2 })
+        append(&courses, Course{ name = "COMP4703", grade = .HD, wam = 85, year = 2, semester = 1 })
 
-    append(&courses[0].deliverables, Deliverable{
-        name = "Assignment 1",
-        mark = 67,
-        grade = .CR,
-    })
-    append(&courses[0].deliverables, Deliverable{
-        name = "Assignment 2",
-        mark = 100,
-        grade = .HD,
-    })
-    append(&courses[0].deliverables, Deliverable{
-        name = "Assignment 3",
-        mark = 50,
-        grade = .PX,
-    })
+        append(&courses[0].deliverables, Deliverable{
+            name = "Assignment 1", weight = 20, mark = 67, grade = .CR,
+        })
+        append(&courses[0].deliverables, Deliverable{
+            name = "Assignment 2", weight = 20, mark = 100, grade = .HD,
+        })
+        append(&courses[0].deliverables, Deliverable{
+            name = "Assignment 3", weight = 20, mark = 50, grade = .PX,
+        })
+    }
+
+    defer {
+        for &c in courses {
+            delete(c.deliverables)
+        }
+        delete(courses)
+    }
 
     slots := build_slots(courses[:])
     defer delete(slots)
@@ -261,11 +381,10 @@ main :: proc() {
     sel_row: uint = 0
     sel_col: uint = 0
     view := View.Grid
-
-    termsize := t.get_term_size()
+    status_msg: string = ""
 
     main_loop: for {
-        //draw
+        termsize := t.get_term_size()
         t.clear(&screen, .Everything)
         t.hide_cursor(true)
         draw_main_box(&screen, 0, 0, termsize.w, termsize.h)
@@ -282,11 +401,31 @@ main :: proc() {
                     )
                     row_y += CELL_HEIGHT + 2
                 }
+
+                // Status bar
                 t.move_cursor(&screen, termsize.h - 2, 2)
-                t.set_text_style(&screen, {.Dim})
-                t.write(&screen, "Arrow keys or Vim (HJKL): navigate | Enter: open | Q: quit")
-                t.reset_styles(&screen)
+                if len(status_msg) > 0 {
+                    t.set_color_style(&screen, .Green, nil)
+                    t.write(&screen, status_msg)
+                    t.reset_styles(&screen)
+                    status_msg = ""
+                } else {
+                    t.set_text_style(&screen, {.Dim})
+                    t.write(&screen, "HJKL/Arrows: navigate | Enter: open | S: save | Q: quit")
+                    t.reset_styles(&screen)
+                }
+
             case .Detail:
+                row_y: uint = 2
+                for slot, i in slots {
+                    is_sel_row := uint(i) == sel_row
+                    draw_semester_row(
+                        &screen, courses[:],
+                        slot.year, slot.sem, row_y,
+                        is_sel_row, sel_col,
+                    )
+                    row_y += CELL_HEIGHT + 2
+                }
                 course := get_course_at(courses[:], slots[sel_row], sel_col)
                 if course != nil {
                     dw: uint = 50
@@ -297,10 +436,9 @@ main :: proc() {
                 }
         }
 
-
         t.blit(&screen)
 
-        //input
+        // Input
         kb_input, kb_ok := t.read(&screen).(t.Keyboard_Input)
         if !kb_ok do continue
 
@@ -312,10 +450,16 @@ main :: proc() {
                     t.move_cursor(&screen, 0, 0)
                     break main_loop
 
+                case .S:
+                    if save_courses(courses[:]) {
+                        status_msg = "Saved to grades.json!"
+                    } else {
+                        status_msg = "Save failed!"
+                    }
+
                 case .Arrow_Up, .K:
                     if sel_row > 0 {
                         sel_row -= 1
-                        // Clamp col to new row's width
                         max_col := count_in_slot(courses[:], slots[sel_row])
                         if max_col > 0 && sel_col >= max_col {
                             sel_col = max_col - 1
@@ -341,17 +485,20 @@ main :: proc() {
                 case .Enter:
                     view = .Detail
                 }
-        case .Detail:
-            #partial switch kb_input.key {
-            case .Escape:
-                view = .Grid
-            case .Q:
-                t.clear(&screen, .Everything)
-                t.move_cursor(&screen, 0, 0)
-                break main_loop
-            }
+
+            case .Detail:
+                #partial switch kb_input.key {
+                case .Escape:
+                    view = .Grid
+                case .S:
+                    if save_courses(courses[:]) {
+                        status_msg = "Saved to grades.json!"
+                    }
+                case .Q:
+                    t.clear(&screen, .Everything)
+                    t.move_cursor(&screen, 0, 0)
+                    break main_loop
+                }
         }
-
     }
-
 }
